@@ -208,5 +208,5 @@ class FloatingScannerService : Service() {
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()
-
-        
+}
+    }
