@@ -1,4 +1,4 @@
-package com.sniper.codes
+  package com.sniper.codes
 
 import android.annotation.SuppressLint
 import android.app.*
@@ -93,11 +93,11 @@ class FloatingScannerService : Service() {
             setOnClickListener { stopSelf() }
         }
 
-        bubbleLayout.addView(closeBtn); bubbleLayout.addView(listBtn); bubbleLayout.addView(bubbleBtn)
+        bubbleLayout.addView(bubbleBtn); bubbleLayout.addView(listBtn); bubbleLayout.addView(closeBtn)
 
         val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
         val params = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, flag, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply {
-            gravity = Gravity.TOP or Gravity.START; x = 100; y = 300
+            gravity = Gravity.TOP or Gravity.START; x = 60; y = 900
         }
 
         var ix = 0; var iy = 0; var tx = 0f; var ty = 0f; var click = false
@@ -124,6 +124,32 @@ class FloatingScannerService : Service() {
         windowManager.addView(bubbleLayout, params)
     }
 
+    private fun enhanceImageForOcr(source: Bitmap): Bitmap {
+        // 1. قص منطقة البث (من 30% إلى 90% من ارتفاع الشاشة) لتجاهل الموقع العلوي والتركيز على الفيديو
+        val cropTop = (source.height * 0.30).toInt()
+        val cropHeight = (source.height * 0.60).toInt()
+        val cropped = Bitmap.createBitmap(source, 0, cropTop, source.width, cropHeight)
+
+        // 2. تكبير الصورة 2.2x لزيادة وضوح الحروف الصغيرة والتمييز بين Z و 2 و B و 8
+        val scaledW = (cropped.width * 2.2).toInt()
+        val scaledH = (cropped.height * 2.2).toInt()
+        val scaled = Bitmap.createScaledBitmap(cropped, scaledW, scaledH, true)
+
+        // 3. زيادة التباين وعزل النص الأبيض عن خلفية اللعبة
+        val contrastBitmap = Bitmap.createBitmap(scaledW, scaledH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(contrastBitmap)
+        val paint = Paint()
+        val cm = ColorMatrix(floatArrayOf(
+            1.6f, 0f, 0f, 0f, -40f,
+            0f, 1.6f, 0f, 0f, -40f,
+            0f, 0f, 1.6f, 0f, -40f,
+            0f, 0f, 0f, 1f, 0f
+        ))
+        paint.colorFilter = ColorMatrixColorFilter(cm)
+        canvas.drawBitmap(scaled, 0f, 0f, paint)
+        return contrastBitmap
+    }
+
     private fun setupPersistentDisplay() {
         val m = resources.displayMetrics
         val w = m.widthPixels; val h = m.heightPixels
@@ -138,13 +164,16 @@ class FloatingScannerService : Service() {
             shouldCaptureNow = false
 
             val p = img.planes[0]
-            val bmp = Bitmap.createBitmap(w + (p.rowStride - p.pixelStride * w) / p.pixelStride, h, Bitmap.Config.ARGB_8888)
-            bmp.copyPixelsFromBuffer(p.buffer)
+            val rawBmp = Bitmap.createBitmap(w + (p.rowStride - p.pixelStride * w) / p.pixelStride, h, Bitmap.Config.ARGB_8888)
+            rawBmp.copyPixelsFromBuffer(p.buffer)
             img.close()
 
-            recognizer.process(InputImage.fromBitmap(Bitmap.createBitmap(bmp, 0, 0, w, h), 0))
+            val cleanBmp = Bitmap.createBitmap(rawBmp, 0, 0, w, h)
+            val enhancedBmp = enhanceImageForOcr(cleanBmp)
+
+            recognizer.process(InputImage.fromBitmap(enhancedBmp, 0))
                 .addOnSuccessListener { res ->
-                    val fullText = res.text.uppercase()
+                    val fullText = res.text.uppercase().replace(" ", "")
                     val matcher = codePattern.matcher(fullText)
                     val foundNow = ArrayList<String>()
                     while (matcher.find()) {
@@ -160,7 +189,7 @@ class FloatingScannerService : Service() {
                         listBtn.visibility = View.VISIBLE
                         listBtn.text = latestCode
                     } else {
-                        Toast.makeText(this, "لم يظهر كود جديد على الشاشة", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "لم يظهر كود جديد", Toast.LENGTH_SHORT).show()
                     }
                 }
                 .addOnFailureListener { resetBubbleColor() }
@@ -187,26 +216,5 @@ class FloatingScannerService : Service() {
 
     private fun vibrate() {
         val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) v.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE)) else @Suppress("DEPRECATION") v.vibrate(120)
     }
-
-    private fun showDialog() {
-        val codesList = capturedCodes.toList().reversed()
-        if (codesList.isEmpty()) return
-        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40); setBackgroundColor(Color.parseColor("#212121")) }
-        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setView(layout).setNegativeButton("إغلاق", null)
-            .setNeutralButton("مسح الكل") { _, _ -> capturedCodes.clear(); listBtn.visibility = View.GONE }.create()
-        dlg.window?.setType(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE)
-        for (c in codesList) {
-            layout.addView(Button(this).apply { text = c; textSize = 16f; setOnClickListener { copyCode(c); dlg.dismiss() } })
-        }
-        dlg.show()
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        virtualDisplay?.release()
-        imageReader?.close()
-        mediaProjection?.stop()
 }
-    }
