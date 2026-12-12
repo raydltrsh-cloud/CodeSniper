@@ -263,5 +263,61 @@ class FloatingScannerService : Service() {
             listBtn.text = "${capturedCodes.size}"
         }
     }
+    private fun showCapturedCodesDialog() {
+        val codesList = capturedCodes.toList().reversed()
+        if (codesList.isEmpty()) return
+
+        val dialogLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 40, 40, 40)
+            setBackgroundColor(Color.parseColor("#212121"))
+        }
+
+        val header = TextView(this).apply {
+            text = "الأكواد المصطادة (اضغط للنسخ)"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            setPadding(0, 0, 0, 20)
+        }
+        dialogLayout.addView(header)
+
+        val alertDialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setView(dialogLayout)
+            .setNegativeButton("إغلاق", null)
+            .setNeutralButton("مسح القائمة") { _, _ ->
+                capturedCodes.clear()
+                listBtn.visibility = View.GONE
+            }
+            .create()
+
+        alertDialog.window?.setType(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else
+                @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+        )
+
+        for (code in codesList) {
+            val itemBtn = Button(this).apply {
+                text = code
+                setOnClickListener {
+                    copyToClipboard(code)
+                    alertDialog.dismiss()
+                }
+            }
+            dialogLayout.addView(itemBtn)
+        }
+
+        alertDialog.show()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopScanning()
+        virtualDisplay?.release()
+        mediaProjection?.stop()
+        if (::bubbleLayout.isInitialized) windowManager.removeView(bubbleLayout)
+    }
+}
 
     
