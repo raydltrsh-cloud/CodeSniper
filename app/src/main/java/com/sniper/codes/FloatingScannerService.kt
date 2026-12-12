@@ -265,6 +265,101 @@ class FloatingScannerService : Service() {
         handler.removeCallbacks(stopScanRunnable)
         handler.postDelayed(stopScanRunnable, 10_000L)
     }
+    private fun startScanningFor10Seconds() {
+        isScanning = true
+        (bubbleBtn.background as GradientDrawable).setColor(Color.parseColor("#2E7D32"))
+        bubbleBtn.text = "⚡"
+        handler.removeCallbacks(stopScanRunnable)
+        handler.postDelayed(stopScanRunnable, 10_000L)
+    }
+
+    private fun stopScanning() {
+        isScanning = false
+        (bubbleBtn.background as GradientDrawable).setColor(Color.parseColor("#D32F2F"))
+        bubbleBtn.text = "🎯"
+    }
+
+    private fun copyToClipboard(code: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("ServerCode", code))
+        handler.post {
+            Toast.makeText(this, "تم نسخ الكود: $code", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun vibrateSuccess() {
+        val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vibrator.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
+        } else {
+            @Suppress("DEPRECATION")
+            vibrator.vibrate(120)
+        }
+    }
+
+    private fun updateCounterBadge() {
+        handler.post {
+            listBtn.visibility = View.VISIBLE
+            listBtn.text = "${capturedCodes.size}"
+        }
+    }
+
+    private fun showCapturedCodesDialog() {
+        val codesList = capturedCodes.toList().reversed()
+        if (codesList.isEmpty()) return
+
+        val dialogLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 40, 40, 40)
+            setBackgroundColor(Color.parseColor("#212121"))
+        }
+
+        val header = TextView(this).apply {
+            text = "الكود الأصلي والبدائل الذكية (اضغط للنسخ)"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setPadding(0, 0, 0, 20)
+        }
+        dialogLayout.addView(header)
+
+        val alertDialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setView(dialogLayout)
+            .setNegativeButton("إغلاق", null)
+            .setNeutralButton("مسح القائمة") { _, _ ->
+                capturedCodes.clear()
+                listBtn.visibility = View.GONE
+            }
+            .create()
+
+        alertDialog.window?.setType(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else
+                @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+        )
+
+        for (code in codesList) {
+            val itemBtn = Button(this).apply {
+                text = code
+                setOnClickListener {
+                    copyToClipboard(code)
+                    alertDialog.dismiss()
+                }
+            }
+            dialogLayout.addView(itemBtn)
+        }
+
+        alertDialog.show()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopScanning()
+        virtualDisplay?.release()
+        mediaProjection?.stop()
+        if (::bubbleLayout.isInitialized) windowManager.removeView(bubbleLayout)
+    }
+}
 
     
  
