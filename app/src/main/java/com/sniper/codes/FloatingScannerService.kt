@@ -265,13 +265,6 @@ class FloatingScannerService : Service() {
         handler.removeCallbacks(stopScanRunnable)
         handler.postDelayed(stopScanRunnable, 10_000L)
     }
-    private fun startScanningFor10Seconds() {
-        isScanning = true
-        (bubbleBtn.background as GradientDrawable).setColor(Color.parseColor("#2E7D32"))
-        bubbleBtn.text = "⚡"
-        handler.removeCallbacks(stopScanRunnable)
-        handler.postDelayed(stopScanRunnable, 10_000L)
-    }
 
     private fun stopScanning() {
         isScanning = false
