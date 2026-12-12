@@ -217,4 +217,4 @@ class FloatingScannerService : Service() {
     private fun vibrate() {
         val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
     }
-}
+} 
