@@ -1,4 +1,4 @@
-                    package com.sniper.codes
+package com.sniper.codes
 
 import android.annotation.SuppressLint
 import android.app.*
@@ -21,7 +21,7 @@ class FloatingScannerService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var bubbleLayout: LinearLayout
     private lateinit var bubbleBtn: TextView
-    private lateinit var codeBadge: TextView
+    private lateinit var listBtn: TextView
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -29,46 +29,41 @@ class FloatingScannerService : Service() {
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val codePattern = Pattern.compile("\\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*[0-9])[A-Z0-9]{12}\\b")
-    
-    private val candidateVotes = HashMap<String, Int>()
-    private var lastVerifiedCode: String? = null
-
-    private var isScanning = false
-    private var lastFrameTime = 0L
+    private val capturedCodes = LinkedHashSet<String>()
     private val handler = Handler(Looper.getMainLooper())
-    private val stopScanRunnable = Runnable { stopScanning() }
+
+    @Volatile
+    private var shouldCaptureNow = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        val channelId = "CodeSniperChannel"
+        val cid = "CodeSniperChannel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(channelId, "CodeSniper", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(cid, "CodeSniper", NotificationManager.IMPORTANCE_LOW)
             )
         }
-        val notif = Notification.Builder(this, channelId)
-            .setContentTitle("CodeSniper نشط")
-            .setSmallIcon(android.R.drawable.ic_menu_search)
-            .build()
-        startForeground(1, notif)
+        startForeground(1, Notification.Builder(this, cid).setContentTitle("CodeSniper يعمل في الخلفية").setSmallIcon(android.R.drawable.ic_menu_search).build())
         setupBubble()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val code = intent?.getIntExtra("RESULT_CODE", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
-        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent?.getParcelableExtra("DATA", Intent::class.java)
-        } else {
-            @Suppress("DEPRECATION") intent?.getParcelableExtra("DATA")
-        }
+        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) intent?.getParcelableExtra("DATA", Intent::class.java) else @Suppress("DEPRECATION") intent?.getParcelableExtra("DATA")
         if (code == Activity.RESULT_OK && data != null) {
             val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection = mgr.getMediaProjection(code, data)
+            mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    virtualDisplay?.release()
+                    virtualDisplay = null
+                }
+            }, handler)
             setupDisplay()
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -81,23 +76,23 @@ class FloatingScannerService : Service() {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor("#D32F2F")); setStroke(4, Color.WHITE) }
         }
 
-        codeBadge = TextView(this).apply {
-            text = ""; textSize = 13f; setTextColor(Color.BLACK); setPadding(24, 12, 24, 12); visibility = View.GONE
-            background = GradientDrawable().apply { cornerRadius = 30f; setColor(Color.parseColor("#FFD600")) }
-            setOnClickListener { lastVerifiedCode?.let { copyCode(it) } }
+        listBtn = TextView(this).apply {
+            text = ""; textSize = 14f; setTypeface(null, Typeface.BOLD); setTextColor(Color.BLACK); setPadding(24, 14, 24, 14); visibility = View.GONE
+            background = GradientDrawable().apply { shape = GradientDrawable.ROUNDED_RECTANGLE; cornerRadius = 40f; setColor(Color.parseColor("#FFD600")); setStroke(3, Color.BLACK) }
+            setOnClickListener { showDialog() }
         }
 
         val closeBtn = TextView(this).apply {
-            text = "✖"; textSize = 12f; setTextColor(Color.WHITE); setPadding(18, 10, 18, 10)
+            text = "✕"; textSize = 13f; setTextColor(Color.WHITE); setPadding(18, 10, 18, 10)
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor("#424242")) }
             setOnClickListener { stopSelf() }
         }
 
-        bubbleLayout.addView(bubbleBtn); bubbleLayout.addView(codeBadge); bubbleLayout.addView(closeBtn)
+        bubbleLayout.addView(closeBtn); bubbleLayout.addView(listBtn); bubbleLayout.addView(bubbleBtn)
 
         val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
         val params = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, flag, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply {
-            gravity = Gravity.TOP or Gravity.START; x = 100; y = 300
+            gravity = Gravity.TOP or Gravity.START; x = 50; y = 900
         }
 
         var ix = 0; var iy = 0; var tx = 0f; var ty = 0f; var click = false
@@ -109,7 +104,21 @@ class FloatingScannerService : Service() {
                     if (Math.abs(dx) > 10 || Math.abs(dy) > 10) { click = false; params.x = ix + dx; params.y = iy + dy; windowManager.updateViewLayout(bubbleLayout, params) }
                     true
                 }
-                MotionEvent.ACTION_UP -> { if (click) { if (isScanning) stopScanning() else startScanning() }; true }
+                MotionEvent.ACTION_UP -> {
+                    if (click) {
+                        if (virtualDisplay == null) {
+                            Toast.makeText(this, "يرجى إعادة تنشيط الشاشة من التطبيق", Toast.LENGTH_SHORT).show()
+                            val i = Intent(this, MainActivity::class.java).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                            startActivity(i)
+                        } else {
+                            (bubbleBtn.background as GradientDrawable).setColor(Color.parseColor("#2E7D32"))
+                            bubbleBtn.text = "⚡"
+                            shouldCaptureNow = true
+                            handler.postDelayed({ resetBubble() }, 800)
+                        }
+                    }
+                    true
+                }
                 else -> false
             }
         }
@@ -119,14 +128,13 @@ class FloatingScannerService : Service() {
     private fun setupDisplay() {
         val m = resources.displayMetrics
         val w = m.widthPixels; val h = m.heightPixels
-        imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        virtualDisplay = mediaProjection?.createVirtualDisplay("Sniper", w, h, m.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, imageReader?.surface, null, null)
+        imageReader?.close()
+        imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
 
         imageReader?.setOnImageAvailableListener({ r ->
             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-            val now = System.currentTimeMillis()
-            if (!isScanning || now - lastFrameTime < 150) { img.close(); return@setOnImageAvailableListener }
-            lastFrameTime = now
+            if (!shouldCaptureNow) { img.close(); return@setOnImageAvailableListener }
+            shouldCaptureNow = false
 
             val p = img.planes[0]
             val bmp = Bitmap.createBitmap(w + (p.rowStride - p.pixelStride * w) / p.pixelStride, h, Bitmap.Config.ARGB_8888)
@@ -134,57 +142,52 @@ class FloatingScannerService : Service() {
 
             recognizer.process(InputImage.fromBitmap(Bitmap.createBitmap(bmp, 0, 0, w, h), 0))
                 .addOnSuccessListener { res ->
-                    if (!isScanning) return@addOnSuccessListener
                     val matcher = codePattern.matcher(res.text.uppercase())
+                    val found = ArrayList<String>()
                     while (matcher.find()) {
-                        val candidate = matcher.group()
-                        val count = (candidateVotes[candidate] ?: 0) + 1
-                        candidateVotes[candidate] = count
-
-                        if (count >= 2) {
-                            lastVerifiedCode = candidate
-                            copyCode(candidate)
-                            vibrate()
-                            handler.post {
-                                codeBadge.text = candidate
-                                codeBadge.visibility = View.VISIBLE
-                                stopScanning()
-                            }
-                            break
-                        }
+                        val c = matcher.group()
+                        capturedCodes.add(c)
+                        found.add(c)
+                    }
+                    resetBubble()
+                    if (found.isNotEmpty()) {
+                        copyCode(found[0]); vibrate()
+                        listBtn.visibility = View.VISIBLE; listBtn.text = found[0]
+                    } else {
+                        Toast.makeText(this, "لم يظهر كود على الشاشة", Toast.LENGTH_SHORT).show()
                     }
                 }
+                .addOnFailureListener { resetBubble() }
         }, handler)
+
+        virtualDisplay = mediaProjection?.createVirtualDisplay("CodeSniper", w, h, m.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, imageReader?.surface, null, handler)
     }
 
-    private fun startScanning() {
-        candidateVotes.clear()
-        isScanning = true
-        (bubbleBtn.background as GradientDrawable).setColor(Color.parseColor("#2E7D32"))
-        bubbleBtn.text = "⚡"
-        handler.removeCallbacks(stopScanRunnable)
-        handler.postDelayed(stopScanRunnable, 10_000L)
-    }
-
-    private fun stopScanning() {
-        isScanning = false
-        (bubbleBtn.background as GradientDrawable).setColor(Color.parseColor("#D32F2F"))
-        bubbleBtn.text = "🎯"
+    private fun resetBubble() {
+        handler.post { (bubbleBtn.background as GradientDrawable).setColor(Color.parseColor("#D32F2F")); bubbleBtn.text = "🎯" }
     }
 
     private fun copyCode(c: String) {
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Code", c))
-        handler.post { Toast.makeText(this, "تم نسخ الكود: $c", Toast.LENGTH_SHORT).show() }
+        handler.post { Toast.makeText(this, "تم نسخ: $c", Toast.LENGTH_SHORT).show() }
     }
 
     private fun vibrate() {
         val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) v.vibrate(VibrationEffect.createOneShot(150, VibrationEffect.DEFAULT_AMPLITUDE)) else @Suppress("DEPRECATION") v.vibrate(150)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) v.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE)) else @Suppress("DEPRECATION") v.vibrate(120)
+    }
+
+    private fun showDialog() {
+        val list = capturedCodes.toList().reversed()
+        if (list.isEmpty()) return
+        val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40); setBackgroundColor(Color.parseColor("#212121")) }
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setView(layout).setNegativeButton("إغلاق", null)
+            .setNeutralButton("مسح") { _, _ -> capturedCodes.clear(); listBtn.visibility = View.GONE }.create()
+        dlg.window?.setType(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE)
+        for (c in list) { layout.addView(Button(this).apply { text = c; textSize = 16f; setOnClickListener { copyCode(c); dlg.dismiss() } }) }
+        dlg.show()
     }
 
     override fun onDestroy() {
-        super.onDestroy(); stopScanning(); virtualDisplay?.release(); mediaProjection?.stop()
-        if (::bubbleLayout.isInitialized) windowManager.removeView(bubbleLayout)
-    }
-}
-        
+        super.onDestroy(); virtualDisplay?.release(); imageReader?.close(); mediaProjection?.stop()
+                          
