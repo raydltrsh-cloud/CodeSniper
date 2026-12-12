@@ -83,7 +83,7 @@ class FloatingScannerService : Service() {
 
         listBtn = TextView(this).apply {
             text = ""; textSize = 14f; setTypeface(null, Typeface.BOLD); setTextColor(Color.BLACK); setPadding(24, 14, 24, 14); visibility = View.GONE
-            background = GradientDrawable().apply { shape = GradientDrawable.ROUNDED_RECTANGLE; cornerRadius = 40f; setColor(Color.parseColor("#FFD600")); setStroke(3, Color.BLACK) }
+            background = GradientDrawable().apply { shape = GradientDrawable.RECTANGLE; cornerRadius = 40f; setColor(Color.parseColor("#FFD600")); setStroke(3, Color.BLACK) }
             setOnClickListener { showDialog() }
         }
 
