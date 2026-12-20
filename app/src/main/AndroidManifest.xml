@@ -30,3 +30,15 @@
 
     </application>
 </manifest>
+        <service
+            android:name=".AutoPasteService"
+            android:exported="true"
+            android:label="CodeSniper Auto-Paste"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+      </service>  
