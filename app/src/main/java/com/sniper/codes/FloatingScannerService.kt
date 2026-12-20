@@ -191,6 +191,7 @@ class FloatingScannerService : Service() {
                     if (foundNow.isNotEmpty()) {
                         val latestCode = foundNow[0]
                         copyCode(latestCode)
+                                                AutoPasteService.instance?.pasteCodeAndConfirm(latestCode)
                         vibrate()
                         listBtn.visibility = View.VISIBLE
                         listBtn.text = latestCode
