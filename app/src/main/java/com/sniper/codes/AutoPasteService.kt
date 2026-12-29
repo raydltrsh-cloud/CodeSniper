@@ -1,12 +1,18 @@
- package com.sniper.codes
+package com.sniper.codes
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Path
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Toast
 
 class AutoPasteService : AccessibilityService() {
 
@@ -14,12 +20,20 @@ class AutoPasteService : AccessibilityService() {
         var instance: AutoPasteService? = null
     }
 
-    private val handler = Handler(Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        Toast.makeText(this, "خدمة اللصق التلقائي متصلة وجاهزة", Toast.LENGTH_SHORT).show()
+
+        serviceInfo = serviceInfo?.apply {
+            eventTypes = AccessibilityEvent.TYPES_ALL_MASK
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            flags = flags or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_REQUEST_ENHANCED_WEB_ACCESSIBILITY
+            notificationTimeout = 100
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -31,43 +45,57 @@ class AutoPasteService : AccessibilityService() {
         instance = null
     }
 
+    /**
+     * الدالة الرئيسية: تنسخ الكود الكامل، تضغط على الخانة الأولى، وتلصق الكود.
+     */
     fun pasteCodeAndConfirm(code: String) {
         if (code.length != 12) return
 
-        val allEditBoxes = ArrayList<AccessibilityNodeInfo>()
-        val targetRoots = ArrayList<AccessibilityNodeInfo>()
+        // 1. نسخ الكود الكامل إلى الحافظة
+        copyToClipboard(code)
 
-        // جمع جميع النوافذ المفتوحة (مهم جداً لوضع تقسيم الشاشة)
-        windows?.forEach { window ->
-            window.root?.let { targetRoots.add(it) }
-        }
-        rootInActiveWindow?.let { targetRoots.add(it) }
-
-        for (root in targetRoots) {
-            findEditTexts(root, allEditBoxes)
-            if (allEditBoxes.size >= 3) {
-                setTextToNode(allEditBoxes[0], code.substring(0, 4))
-                setTextToNode(allEditBoxes[1], code.substring(4, 8))
-                setTextToNode(allEditBoxes[2], code.substring(8, 12))
-                handler.postDelayed({ clickConfirmButton(root) }, 150)
-                return
-            } else if (allEditBoxes.size == 1) {
-                setTextToNode(allEditBoxes[0], code)
-                handler.postDelayed({ clickConfirmButton(root) }, 150)
-                return
+        mainHandler.postDelayed({
+            // 2. محاولة الوصول إلى الخانة الأولى عبر Accessibility
+            val root = rootInActiveWindow
+            val editTexts = mutableListOf<AccessibilityNodeInfo>()
+            if (root != null) {
+                findEditTexts(root, editTexts)
             }
-            allEditBoxes.clear()
-        }
 
-        handler.post {
-            Toast.makeText(this, "تأكد من تفعيل CodeSniper Auto-Paste من إعدادات الوصول", Toast.LENGTH_SHORT).show()
-        }
+            if (editTexts.isNotEmpty()) {
+                // إذا وجدنا حقل إدخال، نركز عليه ونلصق الكود كاملاً
+                val firstField = editTexts[0]
+                firstField.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                firstField.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                mainHandler.postDelayed({
+                    firstField.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                }, 200)
+            } else {
+                // إذا لم نجد الحقل (متصفح)، نستخدم الإيماءات للضغط على الخانة الأولى ولصق الكود
+                val dm = resources.displayMetrics
+                val screenWidth = dm.widthPixels
+                val screenHeight = dm.heightPixels
+
+                // إحداثيات الخانة الأولى (أعلى يسار الشاشة) - يمكن تعديلها حسب شاشتك
+                val x = (screenWidth * 0.17f).toInt()
+                val y = (screenHeight * 0.15f).toInt()
+
+                dispatchTap(x, y) {
+                    // بعد النقر على الخانة الأولى، نلصق الكود الكامل
+                    pasteViaKeyboardShortcutOrAction()
+                }
+            }
+        }, 400)
+    }
+
+    private fun copyToClipboard(text: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Code", text))
     }
 
     private fun findEditTexts(node: AccessibilityNodeInfo?, list: MutableList<AccessibilityNodeInfo>) {
         if (node == null) return
-        val className = node.className?.toString() ?: ""
-        if (node.isEditable || className.contains("EditText", ignoreCase = true)) {
+        if (node.className == "android.widget.EditText") {
             list.add(node)
         }
         for (i in 0 until node.childCount) {
@@ -75,30 +103,43 @@ class AutoPasteService : AccessibilityService() {
         }
     }
 
-    private fun setTextToNode(node: AccessibilityNodeInfo, text: String) {
-        val args = Bundle()
-        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    private fun dispatchTap(x: Int, y: Int, onDone: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val path = Path()
+            path.moveTo(x.toFloat(), y.toFloat())
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, 50))
+                .build()
+            dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    mainHandler.postDelayed({ onDone() }, 200)
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    onDone()
+                }
+            }, null)
+        } else {
+            onDone()
+        }
     }
 
-    private fun clickConfirmButton(node: AccessibilityNodeInfo?) {
-        if (node == null) return
-        val text = node.text?.toString()?.trim() ?: ""
-        val desc = node.contentDescription?.toString()?.trim() ?: ""
+    private fun pasteViaKeyboardShortcutOrAction() {
+        val root = rootInActiveWindow
+        val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
 
-        if (text.contains("يتأكد") || text.equals("CONFIRM", ignoreCase = true) ||
-            desc.contains("يتأكد") || desc.equals("CONFIRM", ignoreCase = true)) {
-            if (node.isClickable) {
-                node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            } else {
-                node.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            }
-            return
-        }
-        for (i in 0 until node.childCount) {
-            clickConfirmButton(node.getChild(i))
+        if (focused != null) {
+            // إذا كان هناك حقل إدخال في التركيز، نلصق فيه
+            focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        } else {
+            // إذا لم يكن هناك حقل إدخال، نعطي بعض الوقت ثم نحاول مرة أخرى
+            mainHandler.postDelayed({
+                val newRoot = rootInActiveWindow
+                val newFocused = newRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                newFocused?.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }, 300)
         }
     }
 }
+
 
