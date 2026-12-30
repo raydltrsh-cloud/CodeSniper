@@ -2,6 +2,7 @@ package com.sniper.codes
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -18,6 +19,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -63,18 +65,14 @@ class FloatingScannerService : Service() {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
-    // نمط كود 12 خانة (أحرف كبيرة + أرقام، على الأقل حرف وأرقام)
     private val codePattern = Pattern.compile(
         "\\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*[0-9])[A-Z0-9]{12}\\b"
     )
 
-    private val usedCodes = HashSet<String>()
+    private val capturedCodes = LinkedHashSet<String>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    @Volatile private var shouldCaptureNow = false
     @Volatile private var isProcessing = false
-    private var lastDetectedCode: String? = null
-
     private var captureTimeoutRunnable: Runnable? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
@@ -176,12 +174,11 @@ class FloatingScannerService : Service() {
         }
 
         val resultBtn = TextView(this).apply {
-            text = ""
+            text = "🗑️ (0)"
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.BLACK)
             setPadding(24, 14, 24, 14)
-            visibility = View.GONE
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 40f
@@ -189,12 +186,7 @@ class FloatingScannerService : Service() {
                 setStroke(3, Color.BLACK)
             }
             setOnClickListener {
-                val current = text.toString()
-                if (current.isNotEmpty()) {
-                    copyCode(current)
-                    Toast.makeText(this@FloatingScannerService,
-                        "تم نسخ الكود مرة أخرى", Toast.LENGTH_SHORT).show()
-                }
+                showClearDialog()
             }
         }
 
@@ -277,25 +269,41 @@ class FloatingScannerService : Service() {
         windowManager.addView(layout, params)
     }
 
-    private fun handleBubbleClick(layout: LinearLayout, targetBtn: TextView) {
-        if (isProcessing) {
-            // إذا كانت هناك عملية جارية، نعرض رسالة فقط ولا نمنع الاستجابة
-            Toast.makeText(this, "جاري التحليل... انتظر لحظة", Toast.LENGTH_SHORT).show()
-            return
+    /**
+     * نافذة منبثقة عند الضغط على الشريط الأصفر:
+     * - مسح الكل
+     * - إغلاق
+     */
+    private fun showClearDialog() {
+        val builder = AlertDialog.Builder(this)
+        builder.setTitle("إدارة الأكواد")
+        builder.setMessage("عدد الأكواد المحفوظة: ${capturedCodes.size}\nهل تريد مسح جميع الأكواد؟")
+
+        builder.setPositiveButton("مسح الكل") { dialog, _ ->
+            capturedCodes.clear()
+            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                .setPrimaryClip(ClipData.newPlainText("", ""))
+            Toast.makeText(this, "تم مسح جميع الأكواد", Toast.LENGTH_SHORT).show()
+            updateCodeCount()
+            dialog.dismiss()
         }
+
+        builder.setNegativeButton("إغلاق") { dialog, _ ->
+            dialog.dismiss()
+        }
+
+        builder.show()
+    }
+
+    private fun handleBubbleClick(layout: LinearLayout, targetBtn: TextView) {
+        if (isProcessing) return
 
         isProcessing = true
         (targetBtn.background as? GradientDrawable)?.setColor(Color.parseColor("#2E7D32"))
         targetBtn.text = "⚡"
-        layout.alpha = 0.25f // شفافية بدلاً من الإخفاء التام
+        layout.alpha = 0.25f
 
-        // إظهار آخر كود إن وجد فوراً
-        lastDetectedCode?.let { code ->
-            codeBtn?.visibility = View.VISIBLE
-            codeBtn?.text = code
-        }
-
-        shouldCaptureNow = true
+        captureLatestFrame()
 
         captureTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         captureTimeoutRunnable = Runnable {
@@ -304,69 +312,60 @@ class FloatingScannerService : Service() {
                 Toast.makeText(this, "انتهت المهلة — حاول مرة أخرى", Toast.LENGTH_SHORT).show()
             }
         }
-        mainHandler.postDelayed(captureTimeoutRunnable!!, 3000)
+        mainHandler.postDelayed(captureTimeoutRunnable!!, 2000)
     }
 
-    private fun setupPersistentDisplay() {
+    private fun captureLatestFrame() {
+        val reader = imageReader ?: return
+        val image = reader.acquireLatestImage()
+        if (image == null) {
+            imageReader?.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                r.setOnImageAvailableListener(null, null)
+                processImage(img)
+            }, mainHandler)
+        } else {
+            processImage(image)
+        }
+    }
+
+    private fun processImage(image: Image) {
         val metrics = resources.displayMetrics
         val width = metrics.widthPixels
         val height = metrics.heightPixels
 
-        imageReader?.close()
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        try {
+            val plane = image.planes[0]
+            val rowPadding = plane.rowStride - plane.pixelStride * width
+            val paddedWidth = width + rowPadding / plane.pixelStride
 
-        imageReader?.setOnImageAvailableListener({ reader ->
-            val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-            if (!shouldCaptureNow) {
-                image.close()
-                return@setOnImageAvailableListener
+            val rawBitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+            rawBitmap.copyPixelsFromBuffer(plane.buffer)
+            image.close()
+
+            val cropTop = (height * 0.25f).toInt()
+            val cropHeight = (height - cropTop).coerceAtLeast(1)
+            val streamBitmap = Bitmap.createBitmap(rawBitmap, 0, cropTop, width, cropHeight)
+            rawBitmap.recycle()
+
+            runFastThreePass(streamBitmap)
+        } catch (e: Exception) {
+            image.close()
+            mainHandler.post {
+                resetBubbleColor()
+                Toast.makeText(this, "خطأ في الالتقاط", Toast.LENGTH_SHORT).show()
             }
-            shouldCaptureNow = false
-
-            try {
-                val plane = image.planes[0]
-                val rowPadding = plane.rowStride - plane.pixelStride * width
-                val paddedWidth = width + rowPadding / plane.pixelStride
-
-                val rawBitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
-                rawBitmap.copyPixelsFromBuffer(plane.buffer)
-                image.close()
-
-                val cropTop = (height * 0.30f).toInt()
-                val cropHeight = (height - cropTop).coerceAtLeast(1)
-                val streamBitmap = Bitmap.createBitmap(rawBitmap, 0, cropTop, width, cropHeight)
-                rawBitmap.recycle()
-
-                runStrictMultiPass(streamBitmap)
-            } catch (e: Exception) {
-                image.close()
-                mainHandler.post {
-                    resetBubbleColor()
-                    Toast.makeText(this, "خطأ في الالتقاط: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }, mainHandler)
-
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "CodeSniperStream",
-            width,
-            height,
-            metrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
-            null,
-            mainHandler
-        )
+        }
     }
 
-    private fun runStrictMultiPass(source: Bitmap) {
+    private fun runFastThreePass(source: Bitmap) {
         val upscaled = upscaleBitmap(source, 1.5f)
         source.recycle()
 
-        val whiteMaskNormal = isolateWhiteText(upscaled, minBright = 200, maxColorDiff = 38)
         val whiteMaskStrict = isolateWhiteText(upscaled, minBright = 228, maxColorDiff = 26)
-
+        val whiteMaskNormal = isolateWhiteText(upscaled, minBright = 200, maxColorDiff = 38)
         val passes = listOf(whiteMaskStrict, whiteMaskNormal, upscaled)
+
         val votes = LinkedHashMap<String, Int>()
         var remaining = passes.size
 
@@ -379,32 +378,30 @@ class FloatingScannerService : Service() {
                         votes[code] = (votes[code] ?: 0) + 1
                     }
                     remaining--
-                    if (remaining == 0) finalizeSingleWinner(votes)
+                    if (remaining == 0) finalizeWinner(votes)
                 }
                 .addOnFailureListener {
                     bitmap.recycle()
                     remaining--
-                    if (remaining == 0) finalizeSingleWinner(votes)
+                    if (remaining == 0) finalizeWinner(votes)
                 }
         }
     }
 
-    private fun finalizeSingleWinner(votes: LinkedHashMap<String, Int>) {
+    private fun finalizeWinner(votes: LinkedHashMap<String, Int>) {
         captureTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
 
-        // نقبل الكود إذا حصل على صوتين على الأقل (أو 1 إذا كان واضحاً جداً)
         val winner = votes.entries
-            .filter { !usedCodes.contains(it.key) && it.value >= 2 }
+            .filter { it.value >= 2 && !capturedCodes.contains(it.key) }
             .maxByOrNull { it.value }
             ?.key
             ?: votes.entries
-                .filter { !usedCodes.contains(it.key) && it.value == 1 }
+                .filter { !capturedCodes.contains(it.key) && it.value >= 1 }
                 .maxByOrNull { it.value }
-                ?.key // قبول الكود حتى لو ظهر مرة واحدة (تسريع)
+                ?.key
 
         if (winner != null) {
-            usedCodes.add(winner)
-            lastDetectedCode = winner
+            capturedCodes.add(winner)
             resetBubbleColor()
             copyCode(winner)
             AutoPasteService.instance?.pasteCodeAndConfirm(winner)
@@ -412,8 +409,7 @@ class FloatingScannerService : Service() {
             mainHandler.post {
                 bubbleLayout?.alpha = 1f
                 bubbleLayout?.visibility = View.VISIBLE
-                codeBtn?.visibility = View.VISIBLE
-                codeBtn?.text = winner
+                updateCodeCount()
             }
         } else {
             resetBubbleColor()
@@ -421,6 +417,30 @@ class FloatingScannerService : Service() {
                 Toast.makeText(this, "لم يتأكد الكود — أعد المحاولة", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    private fun updateCodeCount() {
+        codeBtn?.text = "🗑️ (${capturedCodes.size})"
+    }
+
+    private fun setupPersistentDisplay() {
+        val metrics = resources.displayMetrics
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+
+        imageReader?.close()
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+
+        virtualDisplay = mediaProjection?.createVirtualDisplay(
+            "CodeSniperStream",
+            width,
+            height,
+            metrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface,
+            null,
+            mainHandler
+        )
     }
 
     private fun upscaleBitmap(src: Bitmap, scale: Float): Bitmap {
@@ -498,9 +518,9 @@ class FloatingScannerService : Service() {
     private fun vibrate() {
         val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            vibrator.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
+            vibrator.vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
         } else {
-            @Suppress("DEPRECATION") vibrator.vibrate(120)
+            @Suppress("DEPRECATION") vibrator.vibrate(80)
         }
     }
 
