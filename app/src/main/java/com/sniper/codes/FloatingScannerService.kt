@@ -34,6 +34,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
@@ -173,6 +174,7 @@ class FloatingScannerService : Service() {
             setOnClickListener { stopSelf() }
         }
 
+        // الشريط الأصفر: يعرض عدد الأكواد ويفتح القائمة عند الضغط
         val resultBtn = TextView(this).apply {
             text = "🗑️ (0)"
             textSize = 14f
@@ -186,7 +188,7 @@ class FloatingScannerService : Service() {
                 setStroke(3, Color.BLACK)
             }
             setOnClickListener {
-                showClearDialog()
+                showCodesListDialog()
             }
         }
 
@@ -270,29 +272,66 @@ class FloatingScannerService : Service() {
     }
 
     /**
-     * نافذة منبثقة عند الضغط على الشريط الأصفر:
-     * - مسح الكل
-     * - إغلاق
+     * قائمة الأكواد: كل كود في زر مستقل، مع مسح الكل وإغلاق
      */
-    private fun showClearDialog() {
-        val builder = AlertDialog.Builder(this)
-        builder.setTitle("إدارة الأكواد")
-        builder.setMessage("عدد الأكواد المحفوظة: ${capturedCodes.size}\nهل تريد مسح جميع الأكواد؟")
-
-        builder.setPositiveButton("مسح الكل") { dialog, _ ->
-            capturedCodes.clear()
-            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                .setPrimaryClip(ClipData.newPlainText("", ""))
-            Toast.makeText(this, "تم مسح جميع الأكواد", Toast.LENGTH_SHORT).show()
-            updateCodeCount()
-            dialog.dismiss()
+    private fun showCodesListDialog() {
+        if (capturedCodes.isEmpty()) {
+            Toast.makeText(this, "لا توجد أكواد محفوظة بعد", Toast.LENGTH_SHORT).show()
+            return
         }
 
-        builder.setNegativeButton("إغلاق") { dialog, _ ->
-            dialog.dismiss()
+        val scrollView = ScrollView(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 30, 40, 30)
         }
 
-        builder.show()
+        for (code in capturedCodes) {
+            val codeView = TextView(this).apply {
+                text = code
+                textSize = 16f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.BLACK)
+                gravity = Gravity.CENTER
+                setPadding(30, 35, 30, 35)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 15f
+                    setColor(Color.parseColor("#E0E0E0"))
+                }
+                setOnClickListener {
+                    copyCode(code)
+                    AutoPasteService.instance?.pasteCodeAndConfirm(code)
+                    Toast.makeText(this@FloatingScannerService, "تم نسخ ولصق: $code", Toast.LENGTH_SHORT).show()
+                }
+            }
+            container.addView(codeView)
+
+            val spacer = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    25
+                )
+            }
+            container.addView(spacer)
+        }
+
+        scrollView.addView(container)
+
+        AlertDialog.Builder(this)
+            .setView(scrollView)
+            .setPositiveButton("مسح الكل") { dialog, _ ->
+                capturedCodes.clear()
+                (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText("", ""))
+                Toast.makeText(this, "تم مسح جميع الأكواد", Toast.LENGTH_SHORT).show()
+                updateCodeCount()
+                dialog.dismiss()
+            }
+            .setNegativeButton("إغلاق") { dialog, _ ->
+                dialog.dismiss()
+            }
+            .show()
     }
 
     private fun handleBubbleClick(layout: LinearLayout, targetBtn: TextView) {
@@ -312,7 +351,7 @@ class FloatingScannerService : Service() {
                 Toast.makeText(this, "انتهت المهلة — حاول مرة أخرى", Toast.LENGTH_SHORT).show()
             }
         }
-        mainHandler.postDelayed(captureTimeoutRunnable!!, 2000)
+        mainHandler.postDelayed(captureTimeoutRunnable!!, 3000)
     }
 
     private fun captureLatestFrame() {
@@ -343,8 +382,10 @@ class FloatingScannerService : Service() {
             rawBitmap.copyPixelsFromBuffer(plane.buffer)
             image.close()
 
-            val cropTop = (height * 0.25f).toInt()
-            val cropHeight = (height - cropTop).coerceAtLeast(1)
+            // قص 10% من الأعلى و10% من الأسفل ليشمل الأكواد في الوسط والأعلى
+            val cropTop = (height * 0.10f).toInt()
+            val cropBottom = (height * 0.90f).toInt()
+            val cropHeight = (cropBottom - cropTop).coerceAtLeast(1)
             val streamBitmap = Bitmap.createBitmap(rawBitmap, 0, cropTop, width, cropHeight)
             rawBitmap.recycle()
 
@@ -362,9 +403,11 @@ class FloatingScannerService : Service() {
         val upscaled = upscaleBitmap(source, 1.5f)
         source.recycle()
 
-        val whiteMaskStrict = isolateWhiteText(upscaled, minBright = 228, maxColorDiff = 26)
+        val whiteMaskStrict = isolateWhiteText(upscaled, minBright = 230, maxColorDiff = 24)
         val whiteMaskNormal = isolateWhiteText(upscaled, minBright = 200, maxColorDiff = 38)
-        val passes = listOf(whiteMaskStrict, whiteMaskNormal, upscaled)
+        val highContrast = isolateWhiteText(upscaled, minBright = 180, maxColorDiff = 50)
+
+        val passes = listOf(whiteMaskStrict, whiteMaskNormal, highContrast, upscaled)
 
         val votes = LinkedHashMap<String, Int>()
         var remaining = passes.size
@@ -388,23 +431,50 @@ class FloatingScannerService : Service() {
         }
     }
 
+    /**
+     * تصحيح الأحرف المتشابهة في الكود
+     */
+    private fun normalizeCode(code: String): String {
+        var result = code.uppercase()
+        // استبدال الحروف التي قد تُقرأ كأرقام أو العكس
+        // فقط إذا كانت تسبب مشكلة شائعة
+        result = result.replace('O', '0')
+            .replace('I', '1')
+            .replace('S', '5')
+            .replace('Z', '2')
+            .replace('B', '8')
+            .replace('G', '6')
+        return result
+    }
+
     private fun finalizeWinner(votes: LinkedHashMap<String, Int>) {
         captureTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
 
-        val winner = votes.entries
+        // 1. نقبل فقط الأكواد التي تطابقت في صوتين على الأقل (2 من 3 أو 4)
+        var winner = votes.entries
             .filter { it.value >= 2 && !capturedCodes.contains(it.key) }
             .maxByOrNull { it.value }
             ?.key
-            ?: votes.entries
-                .filter { !capturedCodes.contains(it.key) && it.value >= 1 }
+
+        // 2. إذا لم يوجد صوتان، نجرب الأكواد بصوت واحد بعد تصحيح الأحرف
+        if (winner == null) {
+            val normalizedVotes = LinkedHashMap<String, Int>()
+            for ((code, count) in votes) {
+                val normalized = normalizeCode(code)
+                normalizedVotes[normalized] = (normalizedVotes[normalized] ?: 0) + count
+            }
+            winner = normalizedVotes.entries
+                .filter { it.value >= 2 && !capturedCodes.contains(it.key) }
                 .maxByOrNull { it.value }
                 ?.key
+        }
 
         if (winner != null) {
-            capturedCodes.add(winner)
+            val finalCode = normalizeCode(winner)
+            capturedCodes.add(finalCode)
             resetBubbleColor()
-            copyCode(winner)
-            AutoPasteService.instance?.pasteCodeAndConfirm(winner)
+            copyCode(finalCode)
+            AutoPasteService.instance?.pasteCodeAndConfirm(finalCode)
             vibrate()
             mainHandler.post {
                 bubbleLayout?.alpha = 1f
